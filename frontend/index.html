@@ -1,0 +1,234 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8" />
+  <title>Whisper SRT 비동기 서비스</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <style>
+    :root { --pad: 14px; --gap: 12px; --radius: 14px; }
+    * { box-sizing: border-box; }
+    body { font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, Arial, "Apple SD Gothic Neo", "Noto Sans KR", "Malgun Gothic", sans-serif;
+           margin: 0 auto; padding: 24px 16px; max-width: 980px; background: #0b0c10; color: #eee; }
+    header { margin-bottom: 18px; }
+    h1 { margin: 0 0 6px; font-size: 22px; }
+    p.small { margin: 0; color: #aaa; font-size: 12px; }
+    .card { border: 1px solid #222; background: #111418; border-radius: var(--radius); padding: var(--pad); margin: 12px 0; }
+    .row { display: flex; gap: var(--gap); align-items: center; flex-wrap: wrap; }
+    .grow { flex: 1 1 auto; }
+    .btn { padding: 9px 14px; border-radius: 10px; border: 1px solid #2b2f36; background: #1a1f27; color: #eee; cursor: pointer; }
+    .btn:hover { filter: brightness(1.1); }
+    .btn:disabled { opacity: .55; cursor: not-allowed; }
+    .radio { display: inline-flex; gap: 6px; align-items: center; padding: 6px 10px; border: 1px solid #2b2f36; border-radius: 999px; background: #14181f; }
+    .hint { color: #9ca3af; font-size: 12px; }
+    .task { padding: 12px; border: 1px solid #222; border-radius: 12px; background: #0f1318; }
+    .task-head { display: flex; gap: 8px; align-items: center; justify-content: space-between; margin-bottom: 8px; }
+    .task-title { font-weight: 600; word-break: break-all; }
+    .task-id { color: #94a3b8; font-size: 12px; }
+    .progress-wrap { border: 1px solid #263142; background: #0e1520; border-radius: 8px; width: 280px; height: 16px; overflow: hidden; }
+    .bar { height: 100%; width: 0; background: linear-gradient(90deg, #2dd4bf, #60a5fa); transition: width .5s ease; }
+    .msg { font-size: 12px; color: #a3a3a3; }
+    .btns a.btn { text-decoration: none; }
+    .grid { display: grid; gap: 10px; }
+    .danger { color: #fca5a5; }
+    .ok { color: #86efac; }
+    .api-line { display:flex; gap:10px; align-items:center; }
+    input[type="text"] { background: #0f1318; color:#e5e7eb; border:1px solid #2b2f36; padding:8px 10px; border-radius:10px; width: 320px; }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>Whisper SRT 비동기 서비스</h1>
+    <p class="small">mp4 단일/다중 업로드 · 1초 폴링 · (한글/영어/한·영) 선택 · 개별 다운로드</p>
+  </header>
+
+  <!-- 서버 주소 설정 (파일로 열 때도 동작) -->
+  <section class="card">
+    <div class="api-line">
+      <span class="hint">API 서버</span>
+      <input id="apiBase" type="text" value="http://127.0.0.1:8000" />
+      <button id="healthBtn" class="btn">연결 확인</button>
+      <span id="healthMsg" class="hint"></span>
+    </div>
+  </section>
+
+  <!-- 업로드 & 모드 선택 -->
+  <section class="card">
+    <div class="row">
+      <input id="fileInput" type="file" accept="video/mp4" multiple />
+      <label class="radio"><input type="radio" name="mode" value="ko" /> <span>한글만</span></label>
+      <label class="radio"><input type="radio" name="mode" value="en" /> <span>영어만</span></label>
+      <label class="radio"><input type="radio" name="mode" value="ko_en" checked /> <span>한·영 둘 다</span></label>
+      <button id="startBtn" class="btn">업로드 & 시작</button>
+      <span class="hint">* 1초마다 상태를 폴링합니다.</span>
+    </div>
+  </section>
+
+  <!-- 작업 목록 -->
+  <section id="tasks" class="grid"></section>
+
+<script>
+/* =========================
+   간단 설정/유틸
+========================= */
+const apiBaseEl = document.getElementById("apiBase");
+const tasksEl   = document.getElementById("tasks");
+const fileInput = document.getElementById("fileInput");
+const startBtn  = document.getElementById("startBtn");
+const healthBtn = document.getElementById("healthBtn");
+const healthMsg = document.getElementById("healthMsg");
+
+function API() {
+  return apiBaseEl.value.trim().replace(/\/+$/,'');
+}
+function getMode() {
+  const r = document.querySelector('input[name="mode"]:checked');
+  return r ? r.value : "ko_en";
+}
+function el(tag, attrs={}, html="") {
+  const d = document.createElement(tag);
+  for (const [k,v] of Object.entries(attrs)) {
+    if (k === "class") d.className = v;
+    else d.setAttribute(k, v);
+  }
+  if (html) d.innerHTML = html;
+  return d;
+}
+
+/* =========================
+   작업 목록 상태
+========================= */
+const activeTasks = new Map(); // task_id -> { row, mode }
+
+/* =========================
+   UI 템플릿
+========================= */
+function taskRow({filename, task_id, mode}) {
+  const wrap = el("div", {class:"task", id:`task-${task_id}`});
+  const head = el("div", {class:"task-head"});
+  const title = el("div", {class:"task-title"}, filename);
+  const tid = el("div", {class:"task-id"}, task_id);
+  head.append(title, tid);
+
+  const row = el("div", {class: "row"});
+  const pwrap = el("div", {class:"progress-wrap"});
+  const bar = el("div", {class:"bar", id:`bar-${task_id}`});
+  pwrap.append(bar);
+  const msg = el("div", {class:"msg", id:`msg-${task_id}`}, "대기중...");
+  row.append(pwrap, msg);
+
+  const btns = el("div", {class:"row btns", id:`btns-${task_id}`});
+
+  wrap.append(head, row, btns);
+  return wrap;
+}
+
+/* =========================
+   연결 확인(헬스 체크)
+========================= */
+healthBtn.addEventListener("click", async () => {
+  healthMsg.textContent = "확인 중...";
+  try {
+    const r = await fetch(`${API()}/health`);
+    const j = await r.json();
+    healthMsg.textContent = j.ok ? "연결 OK" : "연결 실패";
+    healthMsg.className = j.ok ? "ok" : "danger";
+  } catch (e) {
+    healthMsg.textContent = "연결 실패";
+    healthMsg.className = "danger";
+  }
+});
+
+/* =========================
+   업로드 & 태스크 생성
+========================= */
+startBtn.addEventListener("click", async () => {
+  const files = fileInput.files;
+  if (!files || files.length === 0) {
+    alert("mp4 파일을 선택하세요.");
+    return;
+  }
+
+  startBtn.disabled = true;
+
+  const form = new FormData();
+  for (const f of files) form.append("files", f);
+  const mode = getMode();
+
+  try {
+    const res = await fetch(`${API()}/upload?mode=${mode}`, { method: "POST", body: form });
+    if (!res.ok) {
+      const t = await res.text().catch(()=>res.statusText);
+      throw new Error(t || "업로드 실패");
+    }
+    const data = await res.json();
+
+    for (const t of data.tasks) {
+      const row = taskRow({filename:t.filename, task_id:t.task_id, mode:data.mode});
+      tasksEl.prepend(row);
+      activeTasks.set(t.task_id, { mode: data.mode });
+    }
+
+  } catch (e) {
+    console.error(e);
+    alert("업로드 중 오류: " + e.message);
+  } finally {
+    startBtn.disabled = false;
+  }
+});
+
+/* =========================
+   상태 폴링 (1초)
+========================= */
+async function pollOnce() {
+  for (const [id, meta] of activeTasks.entries()) {
+    try {
+      const r = await fetch(`${API()}/status/${id}`);
+      if (!r.ok) continue;
+      const s = await r.json();
+
+      const bar = document.getElementById(`bar-${id}`);
+      const msg = document.getElementById(`msg-${id}`);
+      const btns = document.getElementById(`btns-${id}`);
+
+      if (!bar || !msg) { activeTasks.delete(id); continue; }
+
+      if (s.state === "PENDING") {
+        bar.style.width = "1%";
+        msg.textContent = "대기중...";
+      } else if (s.state === "STARTED" || s.state === "PROGRESS") {
+        const pct = Math.max(1, Math.min(99, Number(s.progress ?? 10)));
+        bar.style.width = pct + "%";
+        msg.textContent = s.message || "처리중...";
+      } else if (s.state === "SUCCESS") {
+        bar.style.width = "100%";
+        msg.textContent = "완료!";
+        // 다운로드 버튼 구성
+        btns.innerHTML = "";
+        if (s.mode === "ko" || s.mode === "ko_en") {
+          const a = el("a", {class:"btn", href:`${API()}/download/${id}?lang=ko`}, "한글 SRT 다운로드");
+          a.setAttribute("download", "");
+          btns.appendChild(a);
+        }
+        if (s.mode === "en" || s.mode === "ko_en") {
+          const a = el("a", {class:"btn", href:`${API()}/download/${id}?lang=en`}, "영문 SRT 다운로드");
+          a.setAttribute("download", "");
+          btns.appendChild(a);
+        }
+        activeTasks.delete(id);
+      } else if (s.state === "FAILURE") {
+        bar.style.width = "100%";
+        bar.style.background = "#ef4444";
+        msg.innerHTML = `실패: <span class="danger">${(s.message || "").toString().slice(0,200)}</span>`;
+        activeTasks.delete(id);
+      } else {
+        msg.textContent = s.state;
+      }
+    } catch (e) {
+      // 네트워크 일시 오류는 무시하고 다음 라운드
+    }
+  }
+}
+setInterval(pollOnce, 1000);
+</script>
+</body>
+</html>
